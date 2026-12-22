@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// OpenSSL changes keys on request, which crypto/tls clients cannot do, so this
-// checks key updates against an implementation that is not ours.
-func TestOpenSSLKeyUpdate(t *testing.T) {
+// This checks key updates against implementations that are not ours, which the
+// crypto/tls client cannot do. OpenSSL and LibreSSL both answer when we ask for
+// new keys. Only OpenSSL's client has commands that start a change itself.
+func TestOpenSSLClient(t *testing.T) {
 	t.Parallel()
 	path, err := exec.LookPath("openssl")
 	if err != nil {
@@ -20,8 +21,11 @@ func TestOpenSSLKeyUpdate(t *testing.T) {
 	}
 	version, err := exec.Command(path, "version").Output()
 	check(t, err)
-	if !strings.HasPrefix(string(version), "OpenSSL ") {
-		t.Skipf("%s has no key update command", strings.TrimSpace(string(version)))
+	t.Logf("%s", version)
+	const weAsk = "we ask"
+	steps := []string{"", weAsk, weAsk}
+	if strings.HasPrefix(string(version), "OpenSSL ") {
+		steps = append(steps, "k", "K", weAsk, "K", "k") // K also asks us to change ours
 	}
 	serverConfig, _ := testConfigs(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -48,12 +52,18 @@ func TestOpenSSLKeyUpdate(t *testing.T) {
 	}
 	fromClient := bufio.NewReader(stdout)
 	sender, receiver := linkPair(t)
-	for _, command := range []string{"", "k", "K", "K", "k"} { // K also asks us to change ours
-		if command != "" {
-			before := string(conn.tls.Read.Secret)
+	for _, command := range steps {
+		before := string(conn.tls.Read.Secret)
+		switch command {
+		case "":
+		case weAsk:
+			// The client need not answer until it sends data. LibreSSL answers
+			// at once and OpenSSL waits, so the answer is checked below.
+			conn.updateKeys(t, 1)
+		default:
 			_, err := io.WriteString(stdin, command+"\n")
 			check(t, err)
-			// The command produces no data, so a Read only times out after handling it.
+			// The change brings no data, so a Read only times out after handling it.
 			for deadline := time.Now().Add(testTimeout); string(conn.tls.Read.Secret) == before; {
 				if time.Now().After(deadline) {
 					t.Fatalf("%s: no key update arrived", command)
@@ -77,6 +87,9 @@ func TestOpenSSLKeyUpdate(t *testing.T) {
 		for got[0] != '\n' { // OpenSSL may send CR LF
 			_, err = conn.Read(got[:1])
 			check(t, err)
+		}
+		if changed := string(conn.tls.Read.Secret) != before; changed != (command != "") {
+			t.Fatalf("%q: client changed its keys: %v", command, changed)
 		}
 		_, err = io.WriteString(conn, "answer\n")
 		check(t, err)
