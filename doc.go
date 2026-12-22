@@ -4,16 +4,20 @@
 //
 // The old process accepts connections and hands each to [Wrap], or to [Server]
 // for TLS, and serves the [Conn] it gets back. To upgrade, it starts the new
-// version with [Start] and moves every connection with [Link.Send]:
+// version with [Start], moves the listening socket with [Link.SendListener] and
+// every connection with [Link.Send]:
 //
 //	link, err := turnover.Start(exec.Command(newBinary))
+//	err = link.SendListener(ctx, listener, nil)
 //	for _, s := range sessions {
 //		err := link.Send(ctx, s.conn, s.state())
 //	}
 //
-// The new process takes them with [Link.Receive]:
+// The new process takes them with [Link.ReceiveListener] and [Link.Receive]:
 //
 //	link, err := turnover.Parent()
+//	listener, _, err := link.ReceiveListener(ctx)
+//	go acceptClients(listener)
 //	for {
 //		conn, state, err := link.Receive(ctx, nil)
 //		if err == io.EOF {

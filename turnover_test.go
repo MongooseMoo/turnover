@@ -115,7 +115,7 @@ type received struct {
 	err  error
 }
 
-func receive(t *testing.T, l *Link, check func([]byte) error) <-chan received {
+func receive(t *testing.T, l *Link, check func([]byte) error) chan received {
 	ctx := testContext(t)
 	done := make(chan received, 1)
 	go func() {

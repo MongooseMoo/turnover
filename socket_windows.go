@@ -88,10 +88,13 @@ func (s *socket) discard() {
 	}
 }
 
-func (s *socket) open() (net.Conn, error) {
+// use calls open with the socket as an os.File, from which package net makes its
+// own duplicate, and then closes the socket.
+func (s *socket) use(open func(*os.File) error) error {
 	if s == nil || s.handle == windows.InvalidHandle {
-		return nil, errors.New("no socket was sent")
+		return errors.New("no socket was sent")
 	}
+	defer s.discard()
 	// The socket still reports to the completion port of the process that sent
 	// it. The sender has no operation in progress, so it can be detached here.
 	var none struct {
@@ -101,19 +104,29 @@ func (s *socket) open() (net.Conn, error) {
 	var status windows.IO_STATUS_BLOCK
 	if err := windows.NtSetInformationFile(s.handle, &status, (*byte)(unsafe.Pointer(&none)),
 		uint32(unsafe.Sizeof(none)), windows.FileReplaceCompletionInformation); err != nil {
-		return nil, os.NewSyscallError("NtSetInformationFile", err)
+		return os.NewSyscallError("NtSetInformationFile", err)
+	}
+	// An os.File closes its handle with CloseHandle. Winsock would then keep what
+	// it knows about the socket and apply it to the next one with the same
+	// number. So the file is kept from closing the handle, and discard does it.
+	const protect = 2 // HANDLE_FLAG_PROTECT_FROM_CLOSE
+	if err := windows.SetHandleInformation(s.handle, protect, protect); err != nil {
+		return os.NewSyscallError("SetHandleInformation", err)
 	}
 	f := os.NewFile(uintptr(s.handle), "turnover")
-	s.handle = windows.InvalidHandle
-	defer f.Close()
-	return net.FileConn(f)
+	err := open(f)
+	_ = f.Close() // reports that it could not
+	if e := windows.SetHandleInformation(s.handle, protect, 0); err == nil && e != nil {
+		err = os.NewSyscallError("SetHandleInformation", e)
+	}
+	return err
 }
 
 const protocolInfoLen = int(unsafe.Sizeof(windows.WSAProtocolInfo{}))
 
 // writeOffer sends an offer followed by a duplicate of the socket that only the
 // receiving process can open.
-func (l *Link) writeOffer(rc syscall.RawConn, body []byte) error {
+func (l *Link) writeOffer(kind byte, rc syscall.RawConn, body []byte) error {
 	var info windows.WSAProtocolInfo
 	var dupErr error
 	err := rc.Control(func(fd uintptr) {
@@ -122,7 +135,7 @@ func (l *Link) writeOffer(rc syscall.RawConn, body []byte) error {
 	if err = errors.Join(err, os.NewSyscallError("wsaduplicatesocket", dupErr)); err != nil {
 		return err
 	}
-	m := message(msgOffer, body)
+	m := message(kind, body)
 	defer clear(m)
 	raw := unsafe.Slice((*byte)(unsafe.Pointer(&info)), protocolInfoLen)
 	m = append(m[:messageHeaderLen:messageHeaderLen], append(append([]byte(nil), raw...), body...)...)
@@ -134,7 +147,7 @@ func (l *Link) writeOffer(rc syscall.RawConn, body []byte) error {
 func (l *Link) readHeader() ([]byte, *socket, error) {
 	header := make([]byte, messageHeaderLen)
 	n, err := io.ReadFull(l.s, header)
-	if err != nil || header[0] != msgOffer {
+	if err != nil || header[0] != msgOffer && header[0] != msgListener {
 		return header[:n], nil, err
 	}
 	var info windows.WSAProtocolInfo

@@ -19,7 +19,9 @@ func (s *socket) discard() {}
 
 func (s *socket) open() (net.Conn, error) { return nil, errors.ErrUnsupported }
 
-func (l *Link) writeOffer(syscall.RawConn, []byte) error { return errors.ErrUnsupported }
+func (s *socket) openListener() (*net.TCPListener, error) { return nil, errors.ErrUnsupported }
+
+func (l *Link) writeOffer(byte, syscall.RawConn, []byte) error { return errors.ErrUnsupported }
 
 func (l *Link) readHeader() ([]byte, *socket, error) { return nil, nil, errors.ErrUnsupported }
 

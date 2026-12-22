@@ -8,12 +8,15 @@ There is no proxy in front, no reconnect, and no second TLS handshake.
 ```go
 // The old process
 link, err := turnover.Start(exec.Command(newBinary))
+err = link.SendListener(ctx, listener, nil)
 for _, s := range sessions {
 	err := link.Send(ctx, s.conn, s.state()) // on error, s.conn still works here
 }
 
 // The new process
 link, err := turnover.Parent()
+listener, _, err := link.ReceiveListener(ctx)
+go acceptClients(listener)
 for {
 	conn, state, err := link.Receive(ctx, nil)
 	if err == io.EOF {
@@ -62,6 +65,8 @@ the other process.
 - **One owner.** The new process says it can take the connection, and only then
   does the old one give it up. If anything fails before that, the old process
   carries on, and a `Read` that was waiting does not notice.
+- **No closed door.** The listening socket stays open throughout. Clients who
+  connect during the upgrade wait for the new process to accept them.
 - **Nothing lost.** `Write` reports exactly how much moved with the connection,
   including when the client had stopped reading.
 
@@ -82,7 +87,7 @@ the other process.
   that offer nothing else cannot connect.
 - TLS 1.2 sessions are not resumed. TLS 1.3 sessions are.
 - Both processes run on the same machine.
-- Listening sockets are not moved.
+- Listening sockets move if they are TCP.
 - A link carries live TLS keys. `Start` makes one that only the two processes can
   reach. With `NewLink`, that is up to you.
 - Turnover has its own TLS record layer. It has not had an outside security review.

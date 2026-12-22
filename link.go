@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -38,12 +39,18 @@ func (e *RefusedError) Error() string { return "turnover: connection refused: " 
 // touches it only after receiving commit. If the link breaks in between, the
 // sender carries on and the receiver drops its copy, so two processes never
 // use one connection.
+//
+// A listener moves the same way, offered as msgListener. The sender goes on
+// accepting until it has sent commit. Then it closes its socket and says closed.
 const (
-	msgAsk    = 'a'
-	msgOffer  = 'o'
-	msgAccept = 'y'
-	msgRefuse = 'n'
-	msgCommit = 'c'
+	msgAsk      = 'a'
+	msgOffer    = 'o'
+	msgListener = 'l'
+	msgAccept   = 'y'
+	msgRefuse   = 'n'
+	msgCommit   = 'c'
+	msgClosed   = 'd'
+	msgEnd      = 'e' // no more will come; the link is being closed
 
 	messageHeaderLen = 5
 	maxMessage       = 64 << 20
@@ -54,7 +61,7 @@ type stream interface {
 	SetDeadline(t time.Time) error
 }
 
-// A Link carries connections from one process to another on the same machine.
+// A Link carries connections and listeners from one process to another on the same machine.
 //
 // Everything on a link is trusted: it carries live TLS keys. [Start] makes a
 // link that no other process can reach.
@@ -75,7 +82,18 @@ func newLink(s stream) *Link { return &Link{s: s, timeout: 10 * time.Second} }
 func NewLink(conn *net.UnixConn) *Link { return newLink(conn) }
 
 // Close closes the link. Connections that have not moved are not affected.
-func (l *Link) Close() error { return l.s.Close() }
+func (l *Link) Close() error {
+	// Windows sometimes does not tell a process that the other end of a Unix
+	// domain socket has closed, so say it. A call that is still using the link
+	// is not waited for; closing the link interrupts it.
+	if l.mu.TryLock() {
+		if l.err == nil && l.s.SetDeadline(time.Now().Add(time.Second)) == nil {
+			_ = l.write(msgEnd, nil)
+		}
+		l.mu.Unlock()
+	}
+	return l.s.Close()
+}
 
 // fail makes the link unusable, so that the other process cannot be left
 // waiting for the rest of a move.
@@ -104,18 +122,8 @@ func (l *Link) Send(ctx context.Context, c *Conn, data []byte) error {
 func (l *Link) SendFunc(ctx context.Context, c *Conn, data func() ([]byte, error)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.err != nil {
-		return l.err
-	}
-	if !l.asked {
-		kind, body, _, err := l.next(ctx)
-		if err != nil {
-			return err
-		}
-		if kind != msgAsk || len(body) != 4 {
-			return l.fail(errors.New("turnover: unexpected message on the link"))
-		}
-		l.peer, l.asked = binary.BigEndian.Uint32(body), true
+	if err := l.awaitAsk(ctx); err != nil {
+		return err
 	}
 	extra, err := data()
 	if err != nil {
@@ -146,7 +154,28 @@ func (l *Link) SendFunc(ctx context.Context, c *Conn, data func() ([]byte, error
 	return nil
 }
 
-// offer runs the sender's side of a move. After an error c has not moved.
+// awaitAsk waits until the other process is ready for an offer.
+func (l *Link) awaitAsk(ctx context.Context) error {
+	if l.err != nil {
+		return l.err
+	}
+	if l.asked {
+		return nil
+	}
+	kind, body, _, err := l.next(ctx)
+	if err != nil {
+		return err
+	}
+	if kind != msgAsk || len(body) != 4 {
+		return l.fail(errUnexpected)
+	}
+	l.peer, l.asked = binary.BigEndian.Uint32(body), true
+	return nil
+}
+
+var errUnexpected = errors.New("turnover: unexpected message on the link")
+
+// offer moves c, which the caller has paused. After an error c has not moved.
 func (l *Link) offer(c *Conn, data []byte) error {
 	st, err := c.snapshot(data)
 	if err != nil {
@@ -157,26 +186,31 @@ func (l *Link) offer(c *Conn, data []byte) error {
 		return err
 	}
 	defer clear(body)
+	return l.handOver(msgOffer, c.rc, body)
+}
+
+// handOver runs the sender's side of a move, from the offer to the commit.
+func (l *Link) handOver(kind byte, rc syscall.RawConn, body []byte) error {
 	if len(body) > maxMessage {
-		return errors.New("turnover: connection state is too large")
+		return errors.New("turnover: state is too large")
 	}
 	if err := l.s.SetDeadline(time.Now().Add(l.timeout)); err != nil {
 		return l.fail(err)
 	}
 	l.asked = false
-	if err := l.writeOffer(c.rc, body); err != nil {
+	if err := l.writeOffer(kind, rc, body); err != nil {
 		return l.fail(err)
 	}
-	kind, reason, _, err := l.read()
+	answer, reason, _, err := l.read()
 	if err != nil {
 		return l.fail(noEOF(err))
 	}
-	switch kind {
+	switch answer {
 	case msgAccept:
 	case msgRefuse:
 		return &RefusedError{string(reason)}
 	default:
-		return l.fail(errors.New("turnover: unexpected message on the link"))
+		return l.fail(errUnexpected)
 	}
 	if err := l.write(msgCommit, nil); err != nil {
 		return l.fail(err)
@@ -195,61 +229,17 @@ func (l *Link) offer(c *Conn, data []byte) error {
 func (l *Link) Receive(ctx context.Context, check func(data []byte) error) (*Conn, []byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.err != nil {
-		return nil, nil, l.err
-	}
-	if !l.asked {
-		if err := l.s.SetDeadline(time.Now().Add(l.timeout)); err != nil {
-			return nil, nil, l.fail(err)
+	var st *state
+	sock, err := l.take(ctx, msgOffer, func(body []byte) (err error) {
+		if st, err = parseState(body); err == nil && check != nil {
+			err = check(st.Data)
 		}
-		if err := l.write(msgAsk, binary.BigEndian.AppendUint32(nil, uint32(os.Getpid()))); err != nil {
-			if isDisconnect(err) {
-				err = io.EOF
-			}
-			return nil, nil, l.fail(err)
-		}
-		l.asked = true
-	}
-	kind, body, sock, err := l.next(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	defer clear(body)
 	defer sock.discard()
-	l.asked = false
-	if kind != msgOffer {
-		return nil, nil, l.fail(errors.New("turnover: unexpected message on the link"))
-	}
-	st, err := parseState(body)
-	if err == nil && check != nil {
-		err = check(st.Data)
-	}
-	if err := l.s.SetDeadline(time.Now().Add(l.timeout)); err != nil {
-		return nil, nil, l.fail(err)
-	}
-	if err != nil {
-		reason := err.Error()
-		if err := l.write(msgRefuse, []byte(reason[:min(len(reason), 1024)])); err != nil {
-			return nil, nil, l.fail(err)
-		}
-		return nil, nil, &RefusedError{reason}
-	}
-	if err := l.write(msgAccept, nil); err != nil {
-		return nil, nil, l.fail(err)
-	}
-	// The sender commits or breaks the link. Giving up first could lose a
-	// connection that is already committed, so there is no deadline.
-	if err := l.s.SetDeadline(time.Time{}); err != nil {
-		return nil, nil, l.fail(err)
-	}
-	kind, _, extra, err := l.read()
-	extra.discard()
-	if err != nil {
-		return nil, nil, l.fail(noEOF(err))
-	}
-	if kind != msgCommit {
-		return nil, nil, l.fail(errors.New("turnover: unexpected message on the link"))
-	}
 	conn, err := sock.open()
 	if err != nil {
 		return nil, nil, fmt.Errorf("turnover: open received socket: %w", err)
@@ -260,6 +250,135 @@ func (l *Link) Receive(ctx context.Context, check func(data []byte) error) (*Con
 		return nil, nil, err
 	}
 	return c, st.Data, nil
+}
+
+// SendListener moves a listening socket, with data, to the process that calls
+// [Link.ReceiveListener]. Clients can connect all the while: whoever ln has not
+// accepted yet is accepted by the other process.
+//
+// It waits like [Link.Send] does. If it succeeds, ln is closed, so an Accept
+// that is waiting returns [net.ErrClosed]. What ln accepted before stays with
+// this process. If SendListener returns an error, ln works as before.
+func (l *Link) SendListener(ctx context.Context, ln *net.TCPListener, data []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.awaitAsk(ctx); err != nil {
+		return err
+	}
+	rc, err := ln.SyscallConn()
+	if err != nil {
+		return err
+	}
+	if err := l.handOver(msgListener, rc, data); err != nil {
+		return err
+	}
+	_ = ln.Close() // the receiver's socket keeps the port open
+	if err := l.write(msgClosed, nil); err != nil {
+		_ = l.fail(err) // the receiver has the listener all the same
+	}
+	return nil
+}
+
+// ReceiveListener waits for the next listener and returns it with the data that
+// was sent along. The two processes have to agree on the order in which they
+// send and receive listeners and connections: one that is offered while the
+// receiver waits for the other is refused, and stays where it is.
+func (l *Link) ReceiveListener(ctx context.Context) (*net.TCPListener, []byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var data []byte
+	sock, err := l.take(ctx, msgListener, func(body []byte) error {
+		data = bytes.Clone(body)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer sock.discard()
+	// On Windows the socket can be opened only when the sender no longer uses
+	// it. If the link breaks here the sender is gone, which will do as well.
+	kind, _, extra, err := l.read()
+	extra.discard()
+	if err != nil {
+		_ = l.fail(err)
+	} else if kind != msgClosed {
+		return nil, nil, l.fail(errUnexpected)
+	}
+	ln, err := sock.openListener()
+	if err != nil {
+		return nil, nil, fmt.Errorf("turnover: open received socket: %w", err)
+	}
+	return ln, data, nil
+}
+
+// take runs the receiver's side of a move, from asking to the commit. An error
+// from check refuses the offer.
+func (l *Link) take(ctx context.Context, want byte, check func(body []byte) error) (*socket, error) {
+	if l.err != nil {
+		return nil, l.err
+	}
+	if !l.asked {
+		if err := l.s.SetDeadline(time.Now().Add(l.timeout)); err != nil {
+			return nil, l.fail(err)
+		}
+		if err := l.write(msgAsk, binary.BigEndian.AppendUint32(nil, uint32(os.Getpid()))); err != nil {
+			if isDisconnect(err) {
+				err = io.EOF
+			}
+			return nil, l.fail(err)
+		}
+		l.asked = true
+	}
+	kind, body, sock, err := l.next(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(body)
+	taken := false
+	defer func() {
+		if !taken {
+			sock.discard()
+		}
+	}()
+	l.asked = false
+	switch {
+	case kind == want:
+		err = check(body)
+	case kind == msgOffer:
+		err = errors.New("a connection was sent where a listener was expected")
+	case kind == msgListener:
+		err = errors.New("a listener was sent where a connection was expected")
+	default:
+		return nil, l.fail(errUnexpected)
+	}
+	if err := l.s.SetDeadline(time.Now().Add(l.timeout)); err != nil {
+		return nil, l.fail(err)
+	}
+	if err != nil {
+		reason := err.Error()
+		if err := l.write(msgRefuse, []byte(reason[:min(len(reason), 1024)])); err != nil {
+			return nil, l.fail(err)
+		}
+		return nil, &RefusedError{reason}
+	}
+	if err := l.write(msgAccept, nil); err != nil {
+		return nil, l.fail(err)
+	}
+	// The sender commits or breaks the link. Giving up first could lose what
+	// is already committed, so there is no deadline.
+	if err := l.s.SetDeadline(time.Time{}); err != nil {
+		return nil, l.fail(err)
+	}
+	kind, _, extra, err := l.read()
+	extra.discard()
+	if err != nil {
+		return nil, l.fail(noEOF(err))
+	}
+	if kind != msgCommit {
+		return nil, l.fail(errUnexpected)
+	}
+	taken = true
+	return sock, nil
 }
 
 func parseState(body []byte) (*state, error) {
@@ -306,7 +425,7 @@ func (l *Link) next(ctx context.Context) (kind byte, body []byte, sock *socket, 
 		if len(header) == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
 			return 0, nil, nil, context.Cause(ctx)
 		}
-		if len(header) == 0 && isDisconnect(err) {
+		if len(header) == 0 && (errors.Is(err, io.EOF) || isDisconnect(err)) {
 			err = io.EOF
 		}
 		sock.discard()
@@ -317,6 +436,9 @@ func (l *Link) next(ctx context.Context) (kind byte, body []byte, sock *socket, 
 		return 0, nil, nil, l.fail(err)
 	}
 	kind, body, err = l.readBody(header)
+	if err == nil && kind == msgEnd {
+		err = io.EOF
+	}
 	if err != nil {
 		sock.discard()
 		return 0, nil, nil, l.fail(err)
@@ -356,7 +478,7 @@ func (l *Link) write(kind byte, body []byte) error {
 }
 
 func noEOF(err error) error {
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return io.ErrUnexpectedEOF
 	}
 	return err

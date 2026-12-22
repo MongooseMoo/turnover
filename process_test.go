@@ -49,6 +49,7 @@ func oldServer() error {
 	if err != nil {
 		return err
 	}
+	defer l.Close()
 	fmt.Println(l.Addr())
 	type session struct {
 		conn  *Conn
@@ -85,6 +86,9 @@ func oldServer() error {
 		return err
 	}
 	defer link.Close()
+	if err := link.SendListener(ctx, l.(*net.TCPListener), nil); err != nil {
+		return err
+	}
 	for _, s := range sessions {
 		// The clients are quiet and each has had one line answered.
 		if err := link.Send(ctx, s.conn, []byte("1")); err != nil {
@@ -105,6 +109,25 @@ func newServer() error {
 	if _, err := Parent(); !errors.Is(err, ErrNoLink) {
 		return fmt.Errorf("second Parent: %v", err)
 	}
+	l, _, err := link.ReceiveListener(context.Background())
+	if err != nil {
+		return err
+	}
+	go func() { // until the moved clients have left and the process exits
+		for {
+			sock, err := l.Accept()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "accept:", err)
+				return
+			}
+			c, err := Wrap(sock)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return
+			}
+			go serveLines(c, 0)
+		}
+	}()
 	done := make(chan int)
 	count := 0
 	for {
@@ -190,8 +213,21 @@ func TestUpgradeAcrossProcesses(t *testing.T) {
 			t.Fatalf("answered by process %d as line %d", pid, lines)
 		}
 	}
+	// This client connects before the upgrade, but the old process never accepts it.
+	early, err := net.Dial("tcp", strings.TrimSpace(address))
+	check(t, err)
+	defer early.Close()
 	check(t, stdin.Close())
 	check(t, old.Wait()) // the old process is gone from here on
+	late, err := net.Dial("tcp", strings.TrimSpace(address))
+	check(t, err)
+	defer late.Close()
+	for _, c := range []net.Conn{early, late} {
+		check(t, c.SetDeadline(time.Now().Add(testTimeout)))
+		if pid, lines := ask(client{c, bufio.NewReader(c)}, "new"); pid == old.Process.Pid || lines != 1 {
+			t.Fatalf("a new client was answered by process %d as line %d", pid, lines)
+		}
+	}
 	newPID := 0
 	for i, c := range clients {
 		for want := 2; want < 5; want++ {
@@ -202,7 +238,7 @@ func TestUpgradeAcrossProcesses(t *testing.T) {
 			newPID = pid
 		}
 	}
-	t.Logf("process %d handed 3 connections to process %d and exited", old.Process.Pid, newPID)
+	t.Logf("process %d handed its port and 3 connections to process %d and exited", old.Process.Pid, newPID)
 }
 
 func TestStateFormat(t *testing.T) {

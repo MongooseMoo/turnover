@@ -29,23 +29,25 @@ func (s *socket) discard() {
 	}
 }
 
-func (s *socket) open() (net.Conn, error) {
+// use calls open with the socket as an os.File, from which package net makes its
+// own duplicate, and then closes the socket.
+func (s *socket) use(open func(*os.File) error) error {
 	if s == nil || s.fd < 0 {
-		return nil, errors.New("no socket was sent")
+		return errors.New("no socket was sent")
 	}
 	f := os.NewFile(uintptr(s.fd), "turnover")
 	s.fd = -1
 	defer f.Close()
-	return net.FileConn(f)
+	return open(f)
 }
 
 // writeOffer sends an offer with the socket attached to its first byte.
-func (l *Link) writeOffer(rc syscall.RawConn, body []byte) error {
+func (l *Link) writeOffer(kind byte, rc syscall.RawConn, body []byte) error {
 	conn, ok := l.s.(*net.UnixConn)
 	if !ok {
 		return errors.New("turnover: the link cannot carry sockets")
 	}
-	m := message(msgOffer, body)
+	m := message(kind, body)
 	defer clear(m)
 	var n int
 	var sendErr error
@@ -106,7 +108,7 @@ func parseRights(control []byte) (*socket, error) {
 }
 
 func isDisconnect(err error) bool {
-	return errors.Is(err, unix.EPIPE) || errors.Is(err, unix.ECONNRESET)
+	return errors.Is(err, unix.EPIPE) || errors.Is(err, unix.ECONNRESET) || errors.Is(err, unix.ENOTCONN)
 }
 
 // Start starts cmd as the process that takes over, with a link to it that no
