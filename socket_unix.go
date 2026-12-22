@@ -17,7 +17,7 @@ import (
 func prepareSocket(syscall.RawConn) error { return nil }
 
 // send writes b to the socket and reports exactly how much the kernel took.
-func (c *Conn) send(b []byte) (int, error) { return c.sock.Write(b) }
+func (c *Conn) send(b []byte) (int, error) { return writeAll(c.sock, b) }
 
 // A socket is a received descriptor that is not in use yet.
 type socket struct{ fd int }
@@ -59,7 +59,7 @@ func (l *Link) writeOffer(kind byte, rc syscall.RawConn, body []byte) error {
 	if err = errors.Join(err, sendErr); err != nil {
 		return err
 	}
-	_, err = conn.Write(m[n:])
+	_, err = writeAll(conn, m[n:])
 	return err
 }
 

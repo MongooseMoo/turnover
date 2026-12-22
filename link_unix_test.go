@@ -3,6 +3,7 @@
 package turnover
 
 import (
+	"net"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -17,4 +18,19 @@ func startedPair(t *testing.T) (sender, receiver *Link) {
 	receiver, err = linkFromFD(fds[1])
 	check(t, err)
 	return sender, receiver
+}
+
+// staleError is a socket whose writes succeed and report an error all the same.
+type staleError struct{ net.Conn }
+
+func (staleError) Write(b []byte) (int, error) { return len(b), unix.EAGAIN }
+
+func TestErrorFromCompleteWrite(t *testing.T) {
+	s, _ := tcpPair(t)
+	c, err := Wrap(s)
+	check(t, err)
+	c.sock = staleError{s}
+	if n, err := c.Write([]byte("hello")); n != 5 || err != nil {
+		t.Fatalf("Write: %d, %v", n, err)
+	}
 }

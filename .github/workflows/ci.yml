@@ -134,6 +134,7 @@ jobs:
         with:
           run: |
             ./solaris/turnover.test -test.v -test.count=2 -test.timeout=5m &&
+            ./solaris/turnover.test -test.run MoveDuringTraffic -test.count=60 -test.timeout=5m &&
             ./solaris/websocket.test -test.v -test.count=2 -test.timeout=5m
 
   illumos:

@@ -46,7 +46,7 @@ func testContext(t *testing.T) context.Context {
 
 // smallBuffers lets a client that does not read stop the server after little data.
 func smallBuffers(c net.Conn) error {
-	return errors.Join(c.(*net.TCPConn).SetReadBuffer(256<<10), c.(*net.TCPConn).SetWriteBuffer(256<<10))
+	return errors.Join(c.(*net.TCPConn).SetReadBuffer(128<<10), c.(*net.TCPConn).SetWriteBuffer(128<<10))
 }
 
 // listener makes every connection a turnover.Conn.

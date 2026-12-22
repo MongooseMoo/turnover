@@ -473,8 +473,18 @@ func message(kind byte, body []byte) []byte {
 }
 
 func (l *Link) write(kind byte, body []byte) error {
-	_, err := l.s.Write(message(kind, body))
+	_, err := writeAll(l.s, message(kind, body))
 	return err
+}
+
+// writeAll writes b to w. It ignores an error from a write that took all of b:
+// on Solaris, Go returns whatever error number a successful call left behind.
+func writeAll(w io.Writer, b []byte) (int, error) {
+	n, err := w.Write(b)
+	if n == len(b) && n > 0 {
+		err = nil
+	}
+	return n, err
 }
 
 func noEOF(err error) error {
