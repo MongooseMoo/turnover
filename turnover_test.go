@@ -648,3 +648,19 @@ func TestKeyUpdate(t *testing.T) {
 		t.Fatalf("Read after a flood of key updates: %v", err)
 	}
 }
+
+func TestPendingRecordIsSentAfterMove(t *testing.T) {
+	serverConfig, clientConfig := testConfigs(t)
+	server, client := tlsPair(t, serverConfig, clientConfig)
+	sender, receiver := linkPair(t)
+	wrote := make(chan int, 1)
+	go func() {
+		n, _ := server.Write(make([]byte, 64<<20))
+		wrote <- n
+	}()
+	time.Sleep(200 * time.Millisecond) // the client does not read, so Write is stuck by now
+	move(t, sender, receiver, server, "")
+	n := <-wrote
+	_, err := io.ReadFull(client, make([]byte, n)) // the new owner writes nothing
+	check(t, err)
+}

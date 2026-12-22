@@ -378,6 +378,28 @@ func (c *Conn) flush() error {
 	return err
 }
 
+// sendPending sends what a move kept from being sent, without waiting for the
+// next Write. The caller holds wmu or is the only user of c.
+func (c *Conn) sendPending() {
+	if len(c.pending) == 0 {
+		return
+	}
+	go func() {
+		for {
+			var err error
+			c.wmu.Lock()
+			if !c.moved.Load() && c.werr == nil {
+				err = c.flush()
+			}
+			c.wmu.Unlock()
+			if err != errPaused {
+				return
+			}
+			c.waitMove()
+		}
+	}()
+}
+
 // sendAlert tries to send an alert, giving up if a Write is in the way.
 func (c *Conn) sendAlert(level, alert byte) {
 	if !c.wmu.TryLock() {
@@ -455,5 +477,6 @@ func (s *state) conn(sock net.Conn) (*Conn, error) {
 	if s.EOF {
 		c.rerr = io.EOF
 	}
+	c.sendPending()
 	return c, nil
 }

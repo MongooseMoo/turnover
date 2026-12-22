@@ -1,6 +1,6 @@
 # Turnover
 
-Live TCP and TLS connection handoff between processes, for Go.
+Live TCP, TLS and WebSocket connection handoff between processes, for Go.
 
 A server can replace itself with a new version while its clients stay connected.
 There is no proxy in front, no reconnect, and no second TLS handshake.
@@ -27,6 +27,29 @@ The old process gets its connections from `turnover.Wrap(conn)`, or from
 `turnover.Server(ctx, conn, tlsConfig)` for TLS. Both return a `net.Conn`.
 Processes that did not start each other can use `turnover.NewLink` over a Unix
 domain socket.
+
+## WebSocket
+
+The package `turnover/websocket` moves connections of
+[`github.com/coder/websocket`](https://github.com/coder/websocket). The HTTP
+server's listener has to return `turnover.Conn` connections.
+
+```go
+// The old process
+conn, err := websocket.Accept(w, r, options)
+err = conn.Send(ctx, link, func(state []byte) ([]byte, error) {
+	return json.Marshal(session{WebSocket: state, User: user})
+})
+
+// The new process
+sock, data, err := link.Receive(ctx, nil)
+// unmarshal data into s
+conn, err := websocket.Resume(sock, s.WebSocket, options)
+```
+
+A message that is half received or half sent during the move arrives whole, and
+once. Compression carries on, including with context takeover. Messages are read
+and written whole; there are no streaming readers or writers.
 
 ## How it works
 

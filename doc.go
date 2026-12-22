@@ -30,5 +30,9 @@
 // one committed, the connection is lost with it.
 //
 // Data that the program has taken from Read but not dealt with, such as half a
-// line in a bufio.Reader, is the program's to send along.
+// line in a bufio.Reader, is the program's to send along. [Link.SendFunc] asks
+// for it when the other process is ready.
+//
+// WebSocket connections move with the package
+// [github.com/MongooseMoo/turnover/websocket].
 package turnover

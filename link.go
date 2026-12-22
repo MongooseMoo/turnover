@@ -94,6 +94,14 @@ func (l *Link) fail(err error) error {
 // without disturbing c. Then it pauses c and moves it, which ctx does not
 // interrupt. If Send returns an error, c has not moved and works as before.
 func (l *Link) Send(ctx context.Context, c *Conn, data []byte) error {
+	return l.SendFunc(ctx, c, func() ([]byte, error) { return data, nil })
+}
+
+// SendFunc is like [Link.Send], but gets the data by calling a function once the
+// other process is ready. The function can bring its own use of c to a stop, so
+// that the data is exact. The other process waits meanwhile. If the function
+// returns an error, c does not move and SendFunc returns that error.
+func (l *Link) SendFunc(ctx context.Context, c *Conn, data func() ([]byte, error)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
@@ -109,6 +117,10 @@ func (l *Link) Send(ctx context.Context, c *Conn, data []byte) error {
 		}
 		l.peer, l.asked = binary.BigEndian.Uint32(body), true
 	}
+	extra, err := data()
+	if err != nil {
+		return err
+	}
 
 	c.mv.Lock()
 	defer c.mv.Unlock()
@@ -120,8 +132,9 @@ func (l *Link) Send(ctx context.Context, c *Conn, data []byte) error {
 	defer c.rmu.Unlock()
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if err := l.offer(c, data); err != nil {
+	if err := l.offer(c, extra); err != nil {
 		c.resume()
+		c.sendPending()
 		return err
 	}
 	c.moved.Store(true)
