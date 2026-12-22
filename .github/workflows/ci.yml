@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+      - run: go test -race -count=3 -timeout 5m ./...
+      - run: go test -count=1 -v -timeout 5m ./...
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Vet for every other kind of system
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in windows/amd64 windows/386 windows/arm64 linux/386 linux/arm64 android/arm64 darwin/amd64 \
+            freebsd/arm64 openbsd/arm64 netbsd/arm64 aix/ppc64 js/wasm wasip1/wasm plan9/amd64; do
+            echo "$target"
+            GOOS=${target%/*} GOARCH=${target#*/} go vet ./...
+          done
+      - name: Build test programs for the virtual machines
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for goos in freebsd openbsd netbsd dragonfly solaris illumos; do
+            GOOS=$goos GOARCH=amd64 go test -c -o "tests/$goos.test" .
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tests
+          path: tests
+
+  freebsd:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x freebsd.test
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          run: ./freebsd.test -test.v -test.count=2 -test.timeout=5m
+
+  openbsd:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x openbsd.test
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          run: ./openbsd.test -test.v -test.count=2 -test.timeout=5m
+
+  netbsd:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x netbsd.test
+      - uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        with:
+          run: ./netbsd.test -test.v -test.count=2 -test.timeout=5m
+
+  dragonfly:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x dragonfly.test
+      - uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1.3.5
+        with:
+          run: ./dragonfly.test -test.v -test.count=2 -test.timeout=5m
+
+  solaris:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x solaris.test
+      - uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1.4.2
+        with:
+          run: ./solaris.test -test.v -test.count=2 -test.timeout=5m
+
+  illumos:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tests
+      - run: chmod +x illumos.test
+      - uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        with:
+          run: ./illumos.test -test.v -test.count=2 -test.timeout=5m

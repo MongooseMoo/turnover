@@ -1,0 +1,232 @@
+package turnover
+
+import (
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// prepareSocket makes direct sends nonblocking. It does not change how package
+// net reads, which uses overlapped operations.
+func prepareSocket(rc syscall.RawConn) error {
+	const fionbio = 0x8004667e
+	var ioctlErr error
+	err := rc.Control(func(fd uintptr) {
+		on, returned := uint32(1), uint32(0)
+		ioctlErr = windows.WSAIoctl(windows.Handle(fd), fionbio,
+			(*byte)(unsafe.Pointer(&on)), uint32(unsafe.Sizeof(on)), nil, 0, &returned, nil, 0)
+	})
+	return errors.Join(err, os.NewSyscallError("wsaioctl", ioctlErr))
+}
+
+// send writes b to the socket and reports exactly how much the system took.
+//
+// Package net writes with overlapped sends and cancels them at a deadline, after
+// which nobody knows how much of the data was sent. A connection that moves has
+// to know, so this sends without blocking and waits by polling when the peer is
+// slower than we are; Windows gives Go no way to wait until a socket is writable.
+func (c *Conn) send(b []byte) (int, error) {
+	const longestWait = 50 * time.Millisecond
+	wait := time.Millisecond
+	total := 0
+	for total < len(b) {
+		if err := c.writeExpired(); err != nil {
+			return total, err
+		}
+		chunk := b[total:min(len(b), total+1<<20)]
+		var sent uint32
+		var sendErr error
+		err := c.rc.Control(func(fd uintptr) {
+			buf := windows.WSABuf{Len: uint32(len(chunk)), Buf: &chunk[0]}
+			sendErr = windows.WSASend(windows.Handle(fd), &buf, 1, &sent, 0, nil, nil)
+		})
+		if err != nil {
+			return total, err
+		}
+		if sendErr == nil {
+			total += int(sent)
+			wait = time.Millisecond
+			continue
+		}
+		if sendErr != windows.WSAEWOULDBLOCK {
+			return total, &net.OpError{
+				Op: "write", Net: c.LocalAddr().Network(), Source: c.LocalAddr(), Addr: c.RemoteAddr(),
+				Err: os.NewSyscallError("wsasend", sendErr),
+			}
+		}
+		time.Sleep(wait)
+		wait = min(2*wait, longestWait)
+	}
+	return total, nil
+}
+
+func (c *Conn) writeExpired() error {
+	c.dl.Lock()
+	defer c.dl.Unlock()
+	if c.moving.Load() || !c.writeEnd.IsZero() && !time.Now().Before(c.writeEnd) {
+		return os.ErrDeadlineExceeded
+	}
+	return nil
+}
+
+// A socket is a received duplicate that is not in use yet.
+type socket struct{ handle windows.Handle }
+
+func (s *socket) discard() {
+	if s != nil && s.handle != windows.InvalidHandle {
+		_ = windows.Closesocket(s.handle)
+		s.handle = windows.InvalidHandle
+	}
+}
+
+func (s *socket) open() (net.Conn, error) {
+	if s == nil || s.handle == windows.InvalidHandle {
+		return nil, errors.New("no socket was sent")
+	}
+	// The socket still reports to the completion port of the process that sent
+	// it. The sender has no operation in progress, so it can be detached here.
+	var none struct {
+		port windows.Handle
+		key  uintptr
+	}
+	var status windows.IO_STATUS_BLOCK
+	if err := windows.NtSetInformationFile(s.handle, &status, (*byte)(unsafe.Pointer(&none)),
+		uint32(unsafe.Sizeof(none)), windows.FileReplaceCompletionInformation); err != nil {
+		return nil, os.NewSyscallError("NtSetInformationFile", err)
+	}
+	f := os.NewFile(uintptr(s.handle), "turnover")
+	s.handle = windows.InvalidHandle
+	defer f.Close()
+	return net.FileConn(f)
+}
+
+const protocolInfoLen = int(unsafe.Sizeof(windows.WSAProtocolInfo{}))
+
+// writeOffer sends an offer followed by a duplicate of the socket that only the
+// receiving process can open.
+func (l *Link) writeOffer(rc syscall.RawConn, body []byte) error {
+	var info windows.WSAProtocolInfo
+	var dupErr error
+	err := rc.Control(func(fd uintptr) {
+		dupErr = windows.WSADuplicateSocket(windows.Handle(fd), l.peer, &info)
+	})
+	if err = errors.Join(err, os.NewSyscallError("wsaduplicatesocket", dupErr)); err != nil {
+		return err
+	}
+	m := message(msgOffer, body)
+	defer clear(m)
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&info)), protocolInfoLen)
+	m = append(m[:messageHeaderLen:messageHeaderLen], append(append([]byte(nil), raw...), body...)...)
+	defer clear(m)
+	_, err = l.s.Write(m)
+	return err
+}
+
+func (l *Link) readHeader() ([]byte, *socket, error) {
+	header := make([]byte, messageHeaderLen)
+	n, err := io.ReadFull(l.s, header)
+	if err != nil || header[0] != msgOffer {
+		return header[:n], nil, err
+	}
+	var info windows.WSAProtocolInfo
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&info)), protocolInfoLen)
+	if _, err := io.ReadFull(l.s, raw); err != nil {
+		return header, nil, noEOF(err)
+	}
+	const fromProtocolInfo = -1
+	handle, err := windows.WSASocket(fromProtocolInfo, fromProtocolInfo, fromProtocolInfo, &info, 0,
+		windows.WSA_FLAG_OVERLAPPED|windows.WSA_FLAG_NO_HANDLE_INHERIT)
+	if err != nil {
+		return header, nil, os.NewSyscallError("wsasocket", err)
+	}
+	return header, &socket{handle}, nil
+}
+
+func isDisconnect(err error) bool {
+	for _, code := range []error{
+		windows.ERROR_BROKEN_PIPE, windows.ERROR_NO_DATA, windows.ERROR_PIPE_NOT_CONNECTED,
+		windows.WSAECONNRESET, windows.WSAECONNABORTED,
+	} {
+		if errors.Is(err, code) {
+			return true
+		}
+	}
+	return false
+}
+
+// Start starts cmd as the process that takes over, with a link to it that no
+// other process can reach. The new process gets its end from [Parent].
+//
+// Do not call cmd.Start as well. The caller still has to call cmd.Wait, unless
+// it exits first; the new process then keeps running.
+func Start(cmd *exec.Cmd) (*Link, error) {
+	ours, theirs, err := pipePair()
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(theirs)
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = new(syscall.SysProcAttr)
+	}
+	cmd.SysProcAttr.AdditionalInheritedHandles = append(cmd.SysProcAttr.AdditionalInheritedHandles, syscall.Handle(theirs))
+	cmd.Env = append(cmd.Environ(), linkEnv+"="+strconv.FormatUint(uint64(theirs), 10))
+	if err := cmd.Start(); err != nil {
+		_ = ours.Close()
+		return nil, err
+	}
+	return newLink(ours), nil
+}
+
+// pipePair returns the two ends of a new pipe. theirs can be inherited.
+func pipePair() (ours *os.File, theirs windows.Handle, err error) {
+	name, err := windows.UTF16PtrFromString(`\\.\pipe\turnover-` + rand.Text())
+	if err != nil {
+		return nil, 0, err
+	}
+	// One instance, created first and opened at once: the open below fails if
+	// any other process got to the pipe before it.
+	server, err := windows.CreateNamedPipe(name,
+		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 1<<16, 1<<16, 0, nil)
+	if err != nil {
+		return nil, 0, os.NewSyscallError("CreateNamedPipe", err)
+	}
+	inherit := windows.SecurityAttributes{InheritHandle: 1}
+	inherit.Length = uint32(unsafe.Sizeof(inherit))
+	theirs, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, &inherit,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+	if err != nil {
+		_ = windows.CloseHandle(server)
+		return nil, 0, os.NewSyscallError("CreateFile", err)
+	}
+	return os.NewFile(uintptr(server), "turnover link"), theirs, nil
+}
+
+// Parent returns the link to the process that started this one with [Start], or
+// [ErrNoLink]. It works once.
+func Parent() (*Link, error) {
+	value, ok := os.LookupEnv(linkEnv)
+	if !ok {
+		return nil, ErrNoLink
+	}
+	if err := os.Unsetenv(linkEnv); err != nil {
+		return nil, err
+	}
+	handle, err := strconv.ParseUint(value, 10, strconv.IntSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := windows.SetHandleInformation(windows.Handle(handle), windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+		return nil, os.NewSyscallError("SetHandleInformation", err)
+	}
+	return newLink(os.NewFile(uintptr(handle), "turnover link")), nil
+}
