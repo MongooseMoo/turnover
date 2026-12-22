@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"math"
+	"slices"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -67,6 +68,9 @@ type half struct {
 	suite suite
 	aead  cipher.AEAD
 	iv    []byte
+
+	nonceBuf [12]byte // reused by every record, as is adBuf
+	adBuf    [13]byte
 }
 
 // init derives the cipher from the exported fields.
@@ -115,7 +119,8 @@ func (h *half) explicitNonceLen() int { return h.aead.NonceSize() - len(h.iv) }
 // carries the last eight bytes in the record, so explicit is what the record
 // says when reading and nil when writing.
 func (h *half) nonce(explicit []byte) []byte {
-	nonce := make([]byte, h.aead.NonceSize())
+	nonce := h.nonceBuf[:]
+	clear(nonce)
 	copy(nonce, h.iv)
 	if h.explicitNonceLen() > 0 {
 		if explicit != nil {
@@ -134,7 +139,7 @@ func (h *half) nonce(explicit []byte) []byte {
 }
 
 func (h *half) additionalData12(kind byte, length int) []byte {
-	ad := binary.BigEndian.AppendUint64(make([]byte, 0, 13), h.Seq)
+	ad := binary.BigEndian.AppendUint64(h.adBuf[:0], h.Seq)
 	ad = append(ad, kind, 3, 3)
 	return binary.BigEndian.AppendUint16(ad, uint16(length))
 }
@@ -147,21 +152,25 @@ func (h *half) seal(dst []byte, kind byte, payload []byte) ([]byte, error) {
 		return dst, errSequence
 	}
 	nonce := h.nonce(nil)
+	overhead := h.aead.Overhead()
+	dst = slices.Grow(dst, recordHeaderLen+len(nonce)+len(payload)+1+overhead)
+	start := len(dst)
+	// The plaintext is encrypted where it lies, right behind the header.
 	if h.suite.version == tls.VersionTLS13 {
-		inner := append(append(make([]byte, 0, len(payload)+1), payload...), kind)
-		header := []byte{recordApplicationData, 3, 3, 0, 0}
-		binary.BigEndian.PutUint16(header[3:], uint16(len(inner)+h.aead.Overhead()))
-		dst = append(dst, header...)
-		dst = h.aead.Seal(dst, nonce, inner, header)
+		dst = append(dst, recordApplicationData, 3, 3)
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(payload)+1+overhead))
+		header := dst[start:]
+		dst = append(append(dst, payload...), kind)
+		body := start + recordHeaderLen
+		dst = h.aead.Seal(dst[:body], nonce, dst[body:], header)
 	} else {
-		explicit := nonce[len(h.iv):]
-		if h.explicitNonceLen() == 0 {
-			explicit = nil
-		}
+		explicit := h.explicitNonceLen()
 		dst = append(dst, kind, 3, 3)
-		dst = binary.BigEndian.AppendUint16(dst, uint16(len(explicit)+len(payload)+h.aead.Overhead()))
-		dst = append(dst, explicit...)
-		dst = h.aead.Seal(dst, nonce, payload, h.additionalData12(kind, len(payload)))
+		dst = binary.BigEndian.AppendUint16(dst, uint16(explicit+len(payload)+overhead))
+		dst = append(dst, nonce[len(nonce)-explicit:]...)
+		body := len(dst)
+		dst = append(dst, payload...)
+		dst = h.aead.Seal(dst[:body], nonce, dst[body:], h.additionalData12(kind, len(payload)))
 	}
 	h.Seq++
 	return dst, nil

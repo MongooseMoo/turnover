@@ -306,10 +306,10 @@ func TestMoveDuringTraffic(t *testing.T) {
 			moves := 0
 			for remaining := 2; remaining > 0; {
 				stopped := make(chan result, 1)
-				go func() {
-					rest, err := echo(conn, rest)
+				go func(c *Conn, rest []byte) {
+					rest, err := echo(c, rest)
 					stopped <- result{rest, err}
-				}()
+				}(conn, rest)
 				select {
 				case err := <-clientDone:
 					check(t, err)
