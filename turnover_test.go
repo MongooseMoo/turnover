@@ -142,14 +142,18 @@ func move(t *testing.T, sender, receiver *Link, c *Conn, data string) *Conn {
 func talk(t *testing.T, server, client io.ReadWriter, text string) {
 	t.Helper()
 	for _, way := range []struct{ from, to io.ReadWriter }{{client, server}, {server, client}} {
-		n, err := way.from.Write([]byte(text))
-		check(t, err)
-		if n != len(text) {
-			t.Fatalf("wrote %d bytes of %d", n, len(text))
-		}
+		wrote := make(chan error, 1) // the text may not fit in the socket buffers
+		go func() {
+			n, err := way.from.Write([]byte(text))
+			if err == nil && n != len(text) {
+				err = io.ErrShortWrite
+			}
+			wrote <- err
+		}()
 		got := make([]byte, len(text))
-		_, err = io.ReadFull(way.to, got)
+		_, err := io.ReadFull(way.to, got)
 		check(t, err)
+		check(t, <-wrote)
 		if string(got) != text {
 			t.Fatalf("read %q, want %q", got, text)
 		}
