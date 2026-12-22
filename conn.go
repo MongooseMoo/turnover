@@ -91,6 +91,12 @@ func (c *Conn) TLS() (TLSInfo, bool) {
 	return c.tls.TLSInfo, true
 }
 
+// NetConn returns the connection underneath, for setting socket options. Reading,
+// writing, closing or setting deadlines on it disturbs c, unless the program has
+// stopped using c. If c has no TLS and nothing has used it yet, as when it has just
+// been received, the program can use the connection underneath in its place.
+func (c *Conn) NetConn() net.Conn { return c.sock }
+
 // LocalAddr returns the local network address.
 func (c *Conn) LocalAddr() net.Addr { return c.sock.LocalAddr() }
 
