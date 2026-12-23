@@ -115,11 +115,50 @@ func (s *socket) use(open func(*os.File) error) error {
 	}
 	f := os.NewFile(uintptr(s.handle), "turnover")
 	err := open(f)
+	for range maxStale {
+		if !errors.Is(err, windows.WSAEINVAL) {
+			break
+		}
+		err = open(f) // the duplicate that package net made was stale
+	}
 	_ = f.Close() // reports that it could not
 	if e := windows.SetHandleInformation(s.handle, protect, 0); err == nil && e != nil {
 		err = os.NewSyscallError("SetHandleInformation", e)
 	}
 	return err
+}
+
+// maxStale is how often a stale duplicate is replaced.
+//
+// A socket that is closed with CloseHandle, and not with closesocket, leaves
+// records behind in Winsock. The next duplicate that gets the same handle number
+// takes them for its own, and fails with WSAEINVAL as if it were not bound. When
+// such a duplicate is closed the records are gone. A Go program leaves some at
+// least once, when it first dials: see LoadConnectEx in package syscall.
+const maxStale = 16
+
+// openDuplicate opens a duplicate of a socket made for this process.
+func openDuplicate(info *windows.WSAProtocolInfo) (windows.Handle, error) {
+	for try := 0; ; try++ {
+		const fromProtocolInfo = -1
+		handle, err := windows.WSASocket(fromProtocolInfo, fromProtocolInfo, fromProtocolInfo, info, 0,
+			windows.WSA_FLAG_OVERLAPPED|windows.WSA_FLAG_NO_HANDLE_INHERIT)
+		if err != nil {
+			return windows.InvalidHandle, os.NewSyscallError("wsasocket", err)
+		}
+		if _, err := windows.Getsockname(handle); try == maxStale || !errors.Is(err, windows.WSAEINVAL) {
+			return handle, nil
+		}
+		// A duplicate of a stale one is sound, unless its own number is stale too.
+		again := new(windows.WSAProtocolInfo)
+		err = windows.WSADuplicateSocket(handle, windows.GetCurrentProcessId(), again)
+		if err != nil {
+			_ = windows.Closesocket(handle)
+			return windows.InvalidHandle, os.NewSyscallError("wsaduplicatesocket", err)
+		}
+		defer windows.Closesocket(handle) // info names it until it is opened
+		info = again
+	}
 }
 
 const protocolInfoLen = int(unsafe.Sizeof(windows.WSAProtocolInfo{}))
@@ -155,11 +194,9 @@ func (l *Link) readHeader() ([]byte, *socket, error) {
 	if _, err := io.ReadFull(l.s, raw); err != nil {
 		return header, nil, noEOF(err)
 	}
-	const fromProtocolInfo = -1
-	handle, err := windows.WSASocket(fromProtocolInfo, fromProtocolInfo, fromProtocolInfo, &info, 0,
-		windows.WSA_FLAG_OVERLAPPED|windows.WSA_FLAG_NO_HANDLE_INHERIT)
+	handle, err := openDuplicate(&info)
 	if err != nil {
-		return header, nil, os.NewSyscallError("wsasocket", err)
+		return header, nil, err
 	}
 	return header, &socket{handle}, nil
 }
