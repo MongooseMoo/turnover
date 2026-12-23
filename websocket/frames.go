@@ -19,8 +19,9 @@ import (
 //
 // Its Read never goes past the end of a frame. So when the package reads on, it
 // has dealt with every frame it got, and frames knows which bytes belong to
-// messages nobody has read yet. Its output is a queue, sent in the background:
-// a message is in the queue as a whole before anything waits for the client.
+// messages nobody has read yet. Its output is a queue: a message is in the queue
+// as a whole before anything waits for the client. Whoever waits for output to
+// be sent sends the queue.
 type frames struct {
 	sock *turnover.Conn
 
@@ -199,7 +200,6 @@ func (f *frames) queue(b []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.out = append(f.out, b...)
-	f.startWriting()
 }
 
 // setEncoding returns the position in the output where the queue ends.
@@ -223,25 +223,43 @@ func (f *frames) wait(end uint64, giveWay bool) error {
 		if err := f.err(); err != nil {
 			return err
 		}
-		f.changed.Wait()
+		if f.writing || f.moving {
+			f.changed.Wait()
+			continue
+		}
+		f.writing = true
+		f.write(end)
 	}
+	// Others may still wait for what is left, or have given way.
+	f.startWriting()
 	return nil
+}
+
+func (f *frames) sendQueue() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startWriting()
 }
 
 // startWriting sees to it that the queue is sent. The caller holds mu.
 func (f *frames) startWriting() {
 	if !f.writing && !f.moving && len(f.out) > 0 && f.err() == nil {
 		f.writing = true
-		go f.write()
+		go f.writeAll()
 	}
 }
 
-// write sends the queue. It writes even if the queue is empty, because sock may
-// hold encrypted bytes that pause kept from being sent.
-func (f *frames) write() {
+func (f *frames) writeAll() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for first := true; (first || len(f.out) > 0) && !f.moving && f.err() == nil; first = false {
+	f.write(math.MaxUint64)
+}
+
+// write sends the queue, at least up to end. It writes even if the queue is
+// empty, because sock may hold encrypted bytes that pause kept from being sent.
+// The caller holds mu, which write releases while it sends, and has set writing.
+func (f *frames) write(end uint64) {
+	for first := true; (first || len(f.out) > 0 && f.sent < end) && !f.moving && f.err() == nil; first = false {
 		b := f.out
 		f.mu.Unlock()
 		n, err := f.sock.Write(b)
@@ -280,7 +298,7 @@ func (f *frames) resume(moved bool) {
 	f.moving, f.moved = false, moved
 	if f.err() == nil {
 		f.writing = true
-		go f.write()
+		go f.writeAll()
 	}
 	f.changed.Broadcast()
 }

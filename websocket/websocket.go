@@ -168,7 +168,11 @@ func (c *Conn) encode(ctx context.Context, kind websocket.MessageType, p []byte)
 	}
 	c.f.setEncoding(true)
 	err := c.ws.Write(ctx, kind, p)
-	return c.f.setEncoding(false), err
+	end := c.f.setEncoding(false)
+	if err != nil {
+		c.f.sendQueue() // nobody waits for what did get into it
+	}
+	return end, err
 }
 
 // Ping sends a ping and waits for the answer, as [websocket.Conn.Ping] does.
@@ -353,6 +357,7 @@ func Resume(sock *turnover.Conn, state []byte, opts *websocket.AcceptOptions) (*
 	}
 	f.in = st.In
 	f.queue(st.Out)
+	f.sendQueue()
 	return c, nil
 }
 
